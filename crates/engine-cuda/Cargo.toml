@@ -1,0 +1,16 @@
+[package]
+name = "engine-cuda"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+cc = "1.2"
+
+[lints]
+workspace = true

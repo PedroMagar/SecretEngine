@@ -1,0 +1,26 @@
+[model]
+path = "/mnt/nvme/sengine/Qwen3.8-Flash-Next-REAM-288-W4A16"
+ple_path = "/mnt/nvme/sengine/ple_table.bin"
+native_context_len = 262144
+max_context_multiplier = 4.0      # Teto absoluto: 4x = 1.048.576 tokens
+default_context_multiplier = 2.0  # Padrão para agentes: 2x = 524.288 tokens
+rope_theta = 1000000.0
+
+[hardware]
+device_id = 0
+ple_placement = "host_uva_pinned"
+uva_poll_cpu_core = 2
+kv_pool_memory_fraction = 0.88    # Reserva 88% da VRAM livre para PagedKvPool + GDN Slots
+
+[scheduler]
+max_concurrent_seqs = 16          # Máximo de agentes/sub-agentes ativos simultaneamente
+max_batch_tokens = 2048
+
+[kv_cache]
+block_size = 4
+qsa_top_k_blocks = 512
+
+[server]
+host = "0.0.0.0"
+port = 8000
+model_alias = "Qwen3.8-Flash-Next-REAM-W4A16"

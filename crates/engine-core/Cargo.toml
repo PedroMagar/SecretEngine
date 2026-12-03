@@ -1,0 +1,19 @@
+[package]
+name = "engine-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+core_affinity.workspace = true
+engine-cuda = { path = "../engine-cuda" }
+half.workspace = true
+memmap2.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokenizers.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
