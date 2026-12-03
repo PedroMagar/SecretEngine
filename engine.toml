@@ -7,10 +7,26 @@ default_context_multiplier = 2.0  # Padrão para agentes: 2x = 524.288 tokens
 rope_theta = 1000000.0
 
 [hardware]
-device_id = 0
+device_id = [0, 1]              # Ex.: [0] = 170HX (64GB), [1] = 3090 (24GB), ou [0, 1, 2]
 ple_placement = "host_uva_pinned"
 uva_poll_cpu_core = 2
 kv_pool_memory_fraction = 0.88    # Reserva 88% da VRAM livre para PagedKvPool + GDN Slots
+split_mode = "expert"            # "layer" | "expert" (proporcional por camada) | "tensor"
+gpu_ratios = [0.72, 0.28]        # 2 GPUs: [0.72, 0.28] | 3 GPUs (170HX + 2x3090): [0.57, 0.215, 0.215]
+enable_p2p = true                # Ativa cudaDeviceEnablePeerAccess (NVLink entre 3090s + PCIe P2P)
+
+[expert_rebalance]
+enabled = true
+ema_decay = 0.995                # Janela longa (~200 tokens) para ignorar picos passageiros
+check_interval_tokens = 256      # Avalia distribuição a cada 256 tokens gerados
+imbalance_threshold = 1.32       # Migra apenas se uma GPU exceder 32% da sua cota proporcional
+max_swaps_per_check = 2          # Máximo de swaps 1:1 por ciclo para não competir com o decode
+
+[mtp]
+enabled = true
+draft_model_path = "/models/MTP/mtp-Qwen3.8-Flash-Next-W4A16-G32"
+draft_steps = 3                  # Gera 3 tokens especulativos -> verifica 4 tokens por passada
+mtp_device = 0                   # Mantém o draft head na CMP 170HX (64GB HBM2e)
 
 [scheduler]
 max_concurrent_seqs = 16          # Máximo de agentes/sub-agentes ativos simultaneamente

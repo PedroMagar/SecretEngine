@@ -4,6 +4,43 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SplitMode {
+    /// Divide camadas sequenciais inteiras entre GPUs (1 salto PCIe por fronteira)
+    Layer,
+    /// Divide experts proporcionalmente dentro de cada camada MoE (Expert Parallel assimétrico)
+    Expert,
+    /// Divide matrizes ao longo da dimensão oculta (AllReduce por camada)
+    Tensor,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareConfig {
+    pub device_ids: Vec<i32>,
+    pub split_mode: SplitMode,
+    /// Proporção de VRAM/capacidade por GPU (normalizada automaticamente para soma = 1.0)
+    pub gpu_ratios: Vec<f32>,
+    pub enable_p2p: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExpertRebalanceConfig {
+    pub enabled: bool,
+    pub ema_decay: f32,
+    pub check_interval_tokens: usize,
+    pub imbalance_threshold: f32,
+    pub max_swaps_per_check: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MtpConfig {
+    pub enabled: bool,
+    pub draft_model_path: Option<String>,
+    pub draft_steps: usize,
+    pub mtp_device: i32,
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct EngineFileConfig {
     pub model: ModelSection,

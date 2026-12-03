@@ -4,6 +4,7 @@ use half::{bf16, f16};
 use std::ffi::c_void;
 use std::ptr;
 
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct StepParams {
@@ -74,6 +75,28 @@ unsafe extern "C" {
         idx_dim: i32,
         top_k_blocks: i32,
         stream: CudaStream,
+    ) -> i32;
+
+    fn cudaDeviceCanAccessPeer(can_access: *mut i32, device: i32, peer_device: i32) -> i32;
+    fn cudaDeviceEnablePeerAccess(peer_device: i32, flags: u32) -> i32;
+    fn cudaDeviceGetP2PAttribute(
+        value: *mut i32,
+        attr: i32,
+        src_device: i32,
+        dst_device: i32,
+    ) -> i32;
+    fn cudaStreamCreateWithPriority(
+        stream: *mut *mut c_void,
+        flags: u32,
+        priority: i32,
+    ) -> i32;
+    fn cudaMemcpyPeerAsync(
+        dst: *mut c_void,
+        dst_device: i32,
+        src: *const c_void,
+        src_device: i32,
+        count: usize,
+        stream: *mut c_void,
     ) -> i32;
 }
 
@@ -817,5 +840,206 @@ impl Drop for ComputeStream {
             }
             let _ = cudaStreamDestroy(self.raw);
         }
+    }
+}
+
+#[repr(C)]
+pub struct DeviceContext {
+    pub device_id: i32,
+    pub compute_stream: *mut c_void,
+    pub p2p_stream: *mut c_void,
+    pub rebalance_stream: *mut c_void,
+    /// Buffer de staging pré-alocado para 1 expert Marlin (gate_up + down + scales)
+    pub staging_expert_ptr: *mut c_void,
+    pub expert_byte_size: usize,
+    /// Buffer de ativações enviadas/recebidas por P2P (batch_max * hidden_dim * sizeof(half))
+    pub p2p_act_buffer: *mut c_void,
+}
+
+pub struct MultiGpuContext {
+    pub devices: Vec<DeviceContext>,
+    /// Matriz [num_gpus][num_gpus] indicando acesso P2P direto (NVLink ou PCIe P2P sem bounce na CPU)
+    pub p2p_matrix: Vec<Vec<bool>>,
+    /// Indica se o par (i, j) está unido por NVLink (alta largura de banda / ~2us)
+    pub nvlink_matrix: Vec<Vec<bool>>,
+}
+
+const CUDA_STREAM_NON_BLOCKING: u32 = 0x01;
+const CUDA_DEV_P2P_ATTR_NATIVE_ATOMIC_SUPPORTED: i32 = 0x03;
+
+#[repr(C)]
+pub struct DeviceContext {
+    pub device_id: i32,
+    pub compute_stream: *mut c_void,
+    pub p2p_stream: *mut c_void,
+    pub rebalance_stream: *mut c_void,
+    /// Buffer de staging pré-alocado para 1 expert Marlin (gate_up + down + scales)
+    pub staging_expert_ptr: *mut c_void,
+    pub expert_byte_size: usize,
+    /// Buffer de ativações enviadas/recebidas por P2P (batch_max * hidden_dim * sizeof(half))
+    pub p2p_act_buffer: *mut c_void,
+}
+
+unsafe impl Send for DeviceContext {}
+unsafe impl Sync for DeviceContext {}
+
+pub struct MultiGpuContext {
+    pub devices: Vec<DeviceContext>,
+    /// Matriz [num_gpus][num_gpus] indicando acesso P2P direto (NVLink ou PCIe P2P)
+    pub p2p_matrix: Vec<Vec<bool>>,
+    /// Indica se o par (i, j) está unido por NVLink (~2us de latência)
+    pub nvlink_matrix: Vec<Vec<bool>>,
+}
+
+impl MultiGpuContext {
+    pub fn new(
+        device_ids: &[i32],
+        expert_byte_size: usize,
+        p2p_buffer_bytes: usize,
+        enable_p2p: bool,
+    ) -> Result<Self, String> {
+        let n = device_ids.len();
+        let mut devices = Vec::with_capacity(n);
+        let mut p2p_matrix = vec![vec![false; n]; n];
+        let mut nvlink_matrix = vec![vec![false; n]; n];
+
+        for &dev in device_ids {
+            let mut compute_stream = ptr::null_mut();
+            let mut p2p_stream = ptr::null_mut();
+            let mut rebalance_stream = ptr::null_mut();
+            let mut staging_expert_ptr = ptr::null_mut();
+            let mut p2p_act_buffer = ptr::null_mut();
+
+            unsafe {
+                let err = cudaSetDevice(dev);
+                if err != 0 {
+                    return Err(format!("cudaSetDevice({dev}) falhou com código {err}"));
+                }
+
+                // Prioridade alta (-1) para compute/P2P e baixa (0) para migração de experts
+                if cudaStreamCreateWithPriority(&mut compute_stream, CUDA_STREAM_NON_BLOCKING, -1) != 0
+                    || cudaStreamCreateWithPriority(&mut p2p_stream, CUDA_STREAM_NON_BLOCKING, -1) != 0
+                    || cudaStreamCreateWithPriority(&mut rebalance_stream, CUDA_STREAM_NON_BLOCKING, 0) != 0
+                {
+                    return Err(format!("Falha ao criar streams CUDA na GPU {dev}"));
+                }
+
+                if cudaMalloc(&mut staging_expert_ptr, expert_byte_size) != 0
+                    || cudaMalloc(&mut p2p_act_buffer, p2p_buffer_bytes) != 0
+                {
+                    return Err(format!("Falha ao alocar buffers multi-GPU na GPU {dev}"));
+                }
+            }
+
+            devices.push(DeviceContext {
+                device_id: dev,
+                compute_stream,
+                p2p_stream,
+                rebalance_stream,
+                staging_expert_ptr,
+                expert_byte_size,
+                p2p_act_buffer,
+            });
+        }
+
+        if enable_p2p && n > 1 {
+            for i in 0..n {
+                unsafe {
+                    if cudaSetDevice(device_ids[i]) != 0 {
+                        continue;
+                    }
+                }
+                for j in 0..n {
+                    if i == j {
+                        continue;
+                    }
+                    let mut can_access = 0;
+                    let mut native_atomic = 0;
+                    unsafe {
+                        cudaDeviceCanAccessPeer(&mut can_access, device_ids[i], device_ids[j]);
+                        if can_access == 1 {
+                            let _ = cudaDeviceEnablePeerAccess(device_ids[j], 0);
+                            p2p_matrix[i][j] = true;
+
+                            cudaDeviceGetP2PAttribute(
+                                &mut native_atomic,
+                                CUDA_DEV_P2P_ATTR_NATIVE_ATOMIC_SUPPORTED,
+                                device_ids[i],
+                                device_ids[j],
+                            );
+                            // Atômicos P2P nativos identificam o link NVLink entre as RTX 3090
+                            nvlink_matrix[i][j] = native_atomic == 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            devices,
+            p2p_matrix,
+            nvlink_matrix,
+        })
+    }
+
+    /// Executa a troca física 1:1 de um expert quente por um frio via DMA assíncrono.
+    ///
+    /// # Safety
+    /// `slot_a_ptr` e `slot_b_ptr` devem ser ponteiros válidos alocados nas GPUs `gpu_a` e `gpu_b`
+    /// com tamanho mínimo de `expert_byte_size` bytes.
+    pub unsafe fn execute_expert_swap(
+        &self,
+        gpu_a: usize,
+        slot_a_ptr: *mut c_void,
+        gpu_b: usize,
+        slot_b_ptr: *mut c_void,
+    ) -> Result<(), String> {
+        let dev_a = &self.devices[gpu_a];
+        let dev_b = &self.devices[gpu_b];
+        let bytes = dev_a.expert_byte_size;
+
+        unsafe {
+            // 1. Salva expert B no staging da GPU A
+            let e1 = cudaMemcpyPeerAsync(
+                dev_a.staging_expert_ptr,
+                dev_a.device_id,
+                slot_b_ptr,
+                dev_b.device_id,
+                bytes,
+                dev_a.rebalance_stream,
+            );
+            // 2. Copia expert A diretamente para o slot de B
+            let e2 = cudaMemcpyPeerAsync(
+                slot_b_ptr,
+                dev_b.device_id,
+                slot_a_ptr,
+                dev_a.device_id,
+                bytes,
+                dev_b.rebalance_stream,
+            );
+            if e1 != 0 || e2 != 0 {
+                return Err(format!("Falha no cudaMemcpyPeerAsync (e1={e1}, e2={e2})"));
+            }
+
+            cudaStreamSynchronize(dev_a.rebalance_stream);
+            cudaStreamSynchronize(dev_b.rebalance_stream);
+
+            // 3. Copia staging (antigo B) para o slot de A
+            let e3 = cudaMemcpyPeerAsync(
+                slot_a_ptr,
+                dev_a.device_id,
+                dev_a.staging_expert_ptr,
+                dev_a.device_id,
+                bytes,
+                dev_a.rebalance_stream,
+            );
+            if e3 != 0 {
+                return Err(format!("Falha ao concluir swap no staging (e3={e3})"));
+            }
+
+            cudaStreamSynchronize(dev_a.rebalance_stream);
+        }
+
+        Ok(())
     }
 }

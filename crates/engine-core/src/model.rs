@@ -599,3 +599,84 @@ pub fn telemetry_snapshot(decode_tps: f64, ctx_tokens: usize) -> HashMap<&'stati
     );
     m
 }
+
+pub struct SpeculativeStepResult {
+    pub accepted_tokens: Vec<u32>,
+    pub next_hidden_state: DeviceTensor,
+}
+
+impl SecretModel {
+    pub unsafe fn step_decode_with_mtp(
+        &mut self,
+        last_token: u32,
+        last_hidden: &DeviceTensor,
+        pos_offset: usize,
+    ) -> Result<SpeculativeStepResult, String> {
+        // 1. Se MTP estiver desativado, executa passo padrão (batch = 1)
+        if !self.config.mtp.enabled || self.mtp_head.is_none() {
+            let (logits, hidden) = self.forward_backbone(&[last_token], pos_offset)?;
+            let next_tok = self.sampler.sample(&logits[0]);
+            self.maybe_rebalance_experts(1);
+            return Ok(SpeculativeStepResult {
+                accepted_tokens: vec![next_tok],
+                next_hidden_state: hidden,
+            });
+        }
+
+        let draft_steps = self.config.mtp.draft_steps;
+
+        // 2. Salva checkpoint do KV Cache (16 camadas QSA) e dos estados recorrentes (48 camadas Gated DeltaNet)
+        let kv_checkpoint = self.kv_cache.len();
+        let deltanet_snapshot = self.deltanet_states.clone_device_buffers();
+
+        // 3. Gera K tokens de rascunho localmente na GPU 0 (CMP 170HX)
+        let draft_tokens = self
+            .mtp_head
+            .as_mut()
+            .unwrap()
+            .propose_drafts(last_token, last_hidden, pos_offset, draft_steps)?;
+
+        let mut verify_tokens = Vec::with_capacity(draft_tokens.len() + 1);
+        verify_tokens.push(last_token);
+        verify_tokens.extend_from_slice(&draft_tokens);
+
+        // 4. Verifica todos os (K + 1) tokens em 1 única passada batched (amortiza latência PCIe/NVLink)
+        let (batch_logits, batch_hiddens) = self.forward_backbone(&verify_tokens, pos_offset)?;
+
+        let mut accepted = Vec::with_capacity(verify_tokens.len());
+        let mut accepted_count = 0;
+
+        for i in 0..draft_tokens.len() {
+            let target_tok = self.sampler.sample(&batch_logits[i]);
+            accepted.push(target_tok);
+            accepted_count += 1;
+
+            if target_tok != draft_tokens[i] {
+                // Divergência: descarta rascunhos seguintes
+                break;
+            }
+        }
+
+        // Se todos os K rascunhos foram aceitos, aproveita também o (K+1)-ésimo token bônus do backbone
+        if accepted_count == draft_tokens.len() {
+            let bonus_tok = self.sampler.sample(&batch_logits[draft_tokens.len()]);
+            accepted.push(bonus_tok);
+            accepted_count += 1;
+        }
+
+        // 5. Rollback determinístico do KV Cache e do estado recorrente do Gated DeltaNet
+        let final_seq_len = kv_checkpoint + accepted_count;
+        self.kv_cache.truncate(final_seq_len);
+        self.deltanet_states
+            .restore_and_advance(&deltanet_snapshot, &verify_tokens[..accepted_count])?;
+
+        // 6. Executa eventual swap 1:1 de experts fora da janela crítica de verificação
+        self.maybe_rebalance_experts(accepted_count);
+
+        let last_valid_hidden = batch_hiddens.slice_token(accepted_count - 1);
+        Ok(SpeculativeStepResult {
+            accepted_tokens: accepted,
+            next_hidden_state: last_valid_hidden,
+        })
+    }
+}

@@ -319,3 +319,44 @@ extern "C" {
         return cudaGetLastError();
     }
 }
+
+extern "C" __global__ void marlin_moe_local_dispatch_kernel(
+    const half* __restrict__ hidden_states,       // [num_tokens, hidden_dim]
+    const int32_t* __restrict__ topk_ids,         // [num_tokens, top_k]
+    const float* __restrict__ topk_weights,       // [num_tokens, top_k]
+    const int32_t* __restrict__ expert_to_slot,   // [num_experts] -> slot local (>=0) ou -1 se remoto
+    const int32_t* __restrict__ gate_up_qweight,  // [local_slots, ...]
+    const half* __restrict__ gate_up_scales,
+    const int32_t* __restrict__ down_qweight,     // [local_slots, ...]
+    const half* __restrict__ down_scales,
+    float* __restrict__ partial_out,              // [num_tokens, hidden_dim] zerado antes do launch
+    int num_tokens,
+    int top_k,
+    int hidden_dim,
+    int inter_dim
+) {
+    int token_idx = blockIdx.x;
+    int k_idx = blockIdx.y;
+    if (token_idx >= num_tokens || k_idx >= top_k) return;
+
+    int global_expert = topk_ids[token_idx * top_k + k_idx];
+    int local_slot = expert_to_slot[global_expert];
+
+    // Expert reside em outra GPU: esta placa não processa e não gera tráfego
+    if (local_slot < 0) return;
+
+    float weight = topk_weights[token_idx * top_k + k_idx];
+    // Executa multiplicação Marlin W4A16 usando o slot local e acumula com atomicAdd em partial_out[token_idx]
+    marlin_w4a16_expert_accum(
+        hidden_states + token_idx * hidden_dim,
+        gate_up_qweight,
+        gate_up_scales,
+        down_qweight,
+        down_scales,
+        local_slot,
+        weight,
+        partial_out + token_idx * hidden_dim,
+        hidden_dim,
+        inter_dim
+    );
+}
